@@ -515,3 +515,192 @@ fn void test_match_skeletons_shoulder_clavicle_name_clash() @test
 	test::eq(map[11], 12); // Kiln forearm_R -> Rigsmith elbow_R
 	test::eq(map[12], 13); // Kiln hand_R -> Rigsmith wrist_R
 }
+
+fn void test_match_and_retarget_mhr_style_fingers() @test
+{
+	// MHR-style source: bent-forward elbow, r_wrist_twist -> r_wrist, 5 fingers
+	// with metacarpal stubs (r_thumb0, r_pinky0) and *_null tips plus twist procs.
+	Vec3[33] src_j = {
+		{ 0.0f, 0.90f, 0.0f },     // 0 root
+		{ 0.0f, 1.33f, 0.0f },     // 1 c_spine3
+		{ -0.16f, 1.44f, -0.03f }, // 2 r_uparm
+		{ -0.35f, 1.24f, -0.02f }, // 3 r_lowarm
+		{ -0.39f, 1.21f, 0.01f },  // 4 r_lowarm_twist1_proc
+		{ -0.52f, 1.13f, 0.12f },  // 5 r_wrist_twist
+		{ -0.55f, 1.12f, 0.14f },  // 6 r_wrist
+		{ -0.54f, 1.11f, 0.15f },  // 7 r_thumb0
+		{ -0.54f, 1.10f, 0.17f },  // 8 r_thumb1
+		{ -0.54f, 1.09f, 0.20f },  // 9 r_thumb2
+		{ -0.54f, 1.08f, 0.23f },  // 10 r_thumb3
+		{ -0.53f, 1.07f, 0.26f },  // 11 r_thumb_null
+		{ -0.58f, 1.08f, 0.20f },  // 12 r_index1
+		{ -0.60f, 1.06f, 0.23f },  // 13 r_index2
+		{ -0.62f, 1.05f, 0.24f },  // 14 r_index3
+		{ -0.63f, 1.04f, 0.25f },  // 15 r_index_null
+		{ -0.59f, 1.07f, 0.19f },  // 16 r_middle1
+		{ -0.62f, 1.05f, 0.21f },  // 17 r_middle2
+		{ -0.64f, 1.03f, 0.22f },  // 18 r_middle3
+		{ -0.65f, 1.02f, 0.23f },  // 19 r_middle_null
+		{ -0.59f, 1.07f, 0.17f },  // 20 r_ring1
+		{ -0.62f, 1.04f, 0.18f },  // 21 r_ring2
+		{ -0.64f, 1.02f, 0.19f },  // 22 r_ring3
+		{ -0.65f, 1.01f, 0.20f },  // 23 r_ring_null
+		{ -0.56f, 1.09f, 0.13f },  // 24 r_pinky0
+		{ -0.59f, 1.06f, 0.15f },  // 25 r_pinky1
+		{ -0.61f, 1.04f, 0.16f },  // 26 r_pinky2
+		{ -0.62f, 1.03f, 0.16f },  // 27 r_pinky3
+		{ -0.63f, 1.01f, 0.17f },  // 28 r_pinky_null
+		{ 0.16f, 1.44f, -0.03f },  // 29 l_uparm
+		{ 0.55f, 1.12f, 0.14f },   // 30 l_wrist
+		{ -0.10f, 0.06f, 0.0f },   // 31 r_foot
+		{ 0.10f, 0.06f, 0.0f },    // 32 l_foot
+	};
+	int[33] src_p = {
+		-1, 0, 1, 2, 3, 3, 5,
+		6, 7, 8, 9, 10,
+		6, 12, 13, 14,
+		6, 16, 17, 18,
+		6, 20, 21, 22,
+		6, 24, 25, 26, 27,
+		1, 29, 0, 0,
+	};
+	String[33] src_n = {
+		"root", "c_spine3", "r_uparm", "r_lowarm", "r_lowarm_twist1_proc", "r_wrist_twist", "r_wrist",
+		"r_thumb0", "r_thumb1", "r_thumb2", "r_thumb3", "r_thumb_null",
+		"r_index1", "r_index2", "r_index3", "r_index_null",
+		"r_middle1", "r_middle2", "r_middle3", "r_middle_null",
+		"r_ring1", "r_ring2", "r_ring3", "r_ring_null",
+		"r_pinky0", "r_pinky1", "r_pinky2", "r_pinky3", "r_pinky_null",
+		"l_uparm", "l_wrist", "r_foot", "l_foot",
+	};
+	rig::Skeleton src = { .joints = src_j[..], .parents = src_p[..] };
+
+	// Kiln-style A-pose target with straight arm and 2-joint fingers.
+	Vec3[19] tgt_j = {
+		{ 0.0f, 0.86f, -0.02f },   // 0 hips
+		{ 0.0f, 1.24f, 0.01f },    // 1 chest
+		{ -0.17f, 1.37f, -0.01f }, // 2 upper_arm_R
+		{ -0.39f, 1.21f, -0.01f }, // 3 forearm_R
+		{ -0.59f, 1.07f, 0.02f },  // 4 hand_R
+		{ -0.62f, 1.05f, 0.06f },  // 5 thumb_1_R
+		{ -0.63f, 1.02f, 0.08f },  // 6 thumb_2_R
+		{ -0.66f, 1.02f, 0.06f },  // 7 index_1_R
+		{ -0.68f, 0.99f, 0.07f },  // 8 index_2_R
+		{ -0.66f, 1.02f, 0.04f },  // 9 middle_1_R
+		{ -0.69f, 0.98f, 0.04f },  // 10 middle_2_R
+		{ -0.66f, 1.02f, 0.01f },  // 11 ring_1_R
+		{ -0.69f, 0.98f, 0.01f },  // 12 ring_2_R
+		{ -0.65f, 1.02f, -0.01f }, // 13 pinky_1_R
+		{ -0.68f, 0.99f, -0.01f }, // 14 pinky_2_R
+		{ 0.17f, 1.37f, -0.01f },  // 15 upper_arm_L
+		{ 0.59f, 1.07f, 0.02f },   // 16 hand_L
+		{ -0.10f, 0.06f, 0.0f },   // 17 foot_R
+		{ 0.10f, 0.06f, 0.0f },    // 18 foot_L
+	};
+	int[19] tgt_p = {
+		-1, 0, 1, 2, 3,
+		4, 5, 4, 7, 4, 9, 4, 11, 4, 13,
+		1, 15, 0, 0,
+	};
+	String[19] tgt_n = {
+		"hips", "chest", "upper_arm_R", "forearm_R", "hand_R",
+		"thumb_1_R", "thumb_2_R",
+		"index_1_R", "index_2_R",
+		"middle_1_R", "middle_2_R",
+		"ring_1_R", "ring_2_R",
+		"pinky_1_R", "pinky_2_R",
+		"upper_arm_L", "hand_L", "foot_R", "foot_L",
+	};
+	rig::Skeleton tgt = { .joints = tgt_j[..], .parents = tgt_p[..] };
+
+	bool usable = false;
+	int[] map = rig::match_skeletons(mem, &tgt, tgt_n[..], &src, src_n[..], out_usable: &usable);
+	defer mem::free(map);
+
+	test::@check(usable);
+	test::eq(map[4], 6);   // hand_R -> r_wrist
+	test::eq(map[5], 8);   // thumb_1_R -> r_thumb1
+	test::eq(map[6], 9);   // thumb_2_R -> r_thumb2
+	test::eq(map[7], 12);  // index_1_R -> r_index1
+	test::eq(map[8], 13);  // index_2_R -> r_index2
+	test::eq(map[9], 16);  // middle_1_R -> r_middle1
+	test::eq(map[10], 17); // middle_2_R -> r_middle2
+	test::eq(map[11], 20); // ring_1_R -> r_ring1
+	test::eq(map[12], 21); // ring_2_R -> r_ring2
+	test::eq(map[13], 25); // pinky_1_R -> r_pinky1
+	test::eq(map[14], 26); // pinky_2_R -> r_pinky2
+
+	// Build a 3-frame SourceClip: rest, arm raised 120 deg (straight fingers), arm raised + 45 deg curl on r_index1.
+	usz src_count = src.len();
+	usz samples = 3;
+	rig::SourceClip clip = {
+		.name = ((String)"wave").copy(mem),
+		.duration = 1.0f,
+		.loop = false,
+		.rest = {
+			.joints = alloc::new_array(mem, Vec3, (sz)src_count),
+			.parents = alloc::new_array(mem, int, (sz)src_count),
+		},
+		.joint_names = alloc::new_array(mem, String, (sz)src_count),
+		.bone_dirs = src.bone_directions(mem),
+		.times = alloc::new_array(mem, float, (sz)samples),
+		.turns = alloc::new_array(mem, Quaternionf, (sz)(src_count * samples)),
+		.slides = alloc::new_array(mem, Vec3, (sz)(src_count * samples)),
+		.has_rotation = alloc::new_array(mem, bool, (sz)src_count),
+		.has_translation = alloc::new_array(mem, bool, (sz)src_count),
+		.moved = alloc::new_array(mem, float, (sz)src_count),
+	};
+	defer clip.free(mem);
+	clip.rest.joints[:src_count] = src_j[..];
+	clip.rest.parents[:src_count] = src_p[..];
+	for (usz j = 0; j < src_count; j++) clip.joint_names[j] = src_n[j].copy(mem);
+	clip.times[0] = 0.0f;
+	clip.times[1] = 0.5f;
+	clip.times[2] = 1.0f;
+	foreach (&q : clip.turns) *q = quaternion::IDENTITY;
+
+	// Frame 1 & 2: raise right arm 120 deg around Z.
+	Quaternionf raise_arm = quaternion::from_axis_angle{float}({ 0, 0, 1 }, -2.094395f);
+	clip.turns[1 * src_count + 2] = raise_arm;
+	clip.turns[2 * src_count + 2] = raise_arm;
+
+	// Source palm normal axis (across x long -> curls r_index1 inward toward source palm).
+	Vec3 s_mid = src_j[17] - src_j[6];
+	Vec3 s_raw = (src_j[13] - src_j[6]).normalize() - (src_j[26] - src_j[6]).normalize();
+	Vec3 s_long = s_mid.normalize();
+	Vec3 s_across = (s_raw - s_long * s_raw.dot(s_long)).normalize();
+	Quaternionf curl_45 = quaternion::from_axis_angle{float}(s_across, 0.785398f);
+	clip.turns[2 * src_count + 12] = curl_45;
+	clip.has_rotation[2] = true;
+	clip.has_rotation[12] = true;
+	clip.moved[2] = 2.094395f;
+	clip.moved[12] = 0.785398f;
+
+	rig::RetargetResult res = rig::retarget_clip(mem, &clip, &tgt, tgt_n[..])!!;
+	defer res.free(mem);
+
+	// Frame 1: every target finger joint must stay near identity (< 0.02 rad), zero wrist-coupled drift.
+	for (usz t = 5; t <= 14; t++)
+	{
+		Quaternionf q = res.poses[1].rotations[t];
+		if (q.v.w < 0.0f) q = -q;
+		float ang = q.to_axis_angle().w;
+		test::lt(ang, 0.02f);
+	}
+
+	// Frame 2: index_1_R rotates ~45 deg around the target palm across-axis while ring_1_R stays straight.
+	Quaternionf q_idx = res.poses[2].rotations[7];
+	if (q_idx.v.w < 0.0f) q_idx = -q_idx;
+	float idx_ang = q_idx.to_axis_angle().w;
+	test::eq_approx(idx_ang, 0.785398f, delta: 0.08f);
+
+	Vec3 t_long = (tgt_j[10] - tgt_j[4]).normalize();
+	Vec3 t_raw = (tgt_j[8] - tgt_j[4]).normalize() - (tgt_j[14] - tgt_j[4]).normalize();
+	Vec3 t_across = (t_raw - t_long * t_raw.dot(t_long)).normalize();
+	Vec3 idx_axis = q_idx.to_axis_angle().xyz;
+	test::gt(idx_axis.dot(t_across), 0.90f);
+
+	Quaternionf q_ring = res.poses[2].rotations[11];
+	if (q_ring.v.w < 0.0f) q_ring = -q_ring;
+	test::lt(q_ring.to_axis_angle().w, 0.02f);
+}

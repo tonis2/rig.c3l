@@ -460,13 +460,19 @@ fn RetargetResult? retarget_clip(
 	Quaternionf[] src_world_rot = alloc::new_array(allocator, Quaternionf, (sz)src_count);
 	Vec3[] src_world_pos = alloc::new_array(allocator, Vec3, (sz)src_count);
 	Quaternionf[] carried = alloc::new_array(allocator, Quaternionf, (sz)tgt_count);
+	int[] digit_hub = alloc::new_array(allocator, int, (sz)tgt_count);
+	Quaternionf[] digit_frame = alloc::new_array(allocator, Quaternionf, (sz)tgt_count);
 	defer
 	{
 		alloc::free(allocator, tgt_bones);
 		alloc::free(allocator, src_world_rot);
 		alloc::free(allocator, src_world_pos);
 		alloc::free(allocator, carried);
+		alloc::free(allocator, digit_hub);
+		alloc::free(allocator, digit_frame);
 	}
+
+	compute_digit_frames(target, &src.rest, res.joint_map, digit_hub, digit_frame);
 
 	float safe_src_h = src_height > 1.0e-6f ? src_height : 1.0f;
 
@@ -496,6 +502,22 @@ fn RetargetResult? retarget_clip(
 				continue;
 			}
 			usz sj = (usz)mapped;
+			if (digit_hub[t] >= 0)
+			{
+				// Retarget digit joints in the hand's orthonormal frame to eliminate wrist-coupled drift.
+				int mp = p;
+				while (mp >= 0 && res.joint_map[(usz)mp] < 0) mp = target.parents[(usz)mp];
+				if (mp >= 0)
+				{
+					usz sp = (usz)res.joint_map[(usz)mp];
+					Quaternionf l_src = src_world_rot[sp].invert().mul(src_world_rot[sj]).normalize();
+					Quaternionf q_h = digit_frame[t];
+					Quaternionf l_tgt = q_h.mul(l_src).mul(q_h.invert()).normalize();
+					pose.rotations[t] = l_tgt;
+					carried[t] = onto_parent.mul(l_tgt).normalize();
+					continue;
+				}
+			}
 			Quaternionf authored = src_world_rot[sj];
 			if (p < 0) heading = figure_heading(authored);
 			carried[t] = carried_turn(authored, src.bone_dirs[sj], tgt_bones[t], heading);
@@ -544,6 +566,123 @@ fn RetargetResult? retarget_clip(
 }
 
 // --- Local glTF import helpers ---
+
+fn void compute_digit_frames(
+	Skeleton* target,
+	Skeleton* source,
+	int[] joint_map,
+	int[] digit_hub,
+	Quaternionf[] digit_frame) @local => @pool()
+{
+	usz tgt_count = target.len();
+	digit_hub[:tgt_count] = -1;
+	foreach (&q : digit_frame[:tgt_count]) *q = quaternion::IDENTITY;
+
+	float tgt_h = target.height();
+	if (tgt_h <= 1.0e-6f) return;
+	float max_arc = 0.18f * tgt_h;
+
+	MatchChainList chains;
+	chains.tinit();
+
+	for (usz t_hub = 0; t_hub < tgt_count; t_hub++)
+	{
+		if (joint_map[t_hub] < 0) continue;
+		chains.clear();
+
+		for (usz c = 0; c < tgt_count; c++)
+		{
+			if (target.parents[c] != (int)t_hub || joint_map[c] < 0) continue;
+			MatchUszList chain;
+			chain.tinit();
+			if (collect_digit_chain(target, c, t_hub, 0.0f, max_arc, &chain))
+			{
+				chains.push(chain);
+			}
+		}
+		if (chains.len() < 2) continue;
+
+		usz s_hub = (usz)joint_map[t_hub];
+		sz count = chains.len();
+		Vec3[] t_vecs = alloc::new_array(tmem, Vec3, count);
+		Vec3[] s_vecs = alloc::new_array(tmem, Vec3, count);
+		Vec3 t_sum = { 0, 0, 0 };
+		Vec3 s_sum = { 0, 0, 0 };
+		sz valid = 0;
+
+		for (sz d = 0; d < count; d++)
+		{
+			sz t_tip = -1;
+			foreach (tj : chains[d])
+			{
+				if (joint_map[tj] >= 0) t_tip = (sz)tj;
+			}
+			if (t_tip < 0) continue;
+			usz s_tip = (usz)joint_map[(usz)t_tip];
+			Vec3 tv = target.joints[(usz)t_tip] - target.joints[t_hub];
+			Vec3 sv = source.joints[s_tip] - source.joints[s_hub];
+			if (tv.length_sq() < 1.0e-8f || sv.length_sq() < 1.0e-8f) continue;
+			t_vecs[valid] = tv;
+			s_vecs[valid] = sv;
+			t_sum += tv;
+			s_sum += sv;
+			valid++;
+		}
+		if (valid < 2 || t_sum.length() < 1.0e-4f || s_sum.length() < 1.0e-4f) continue;
+
+		Vec3 t_long = t_sum.normalize();
+		Vec3 s_long = s_sum.normalize();
+
+		float best_spread = -1.0f;
+		sz best_a = 0;
+		sz best_b = 1;
+		for (sz a = 0; a < valid; a++)
+		{
+			Vec3 na = t_vecs[a].normalize();
+			for (sz b = a + 1; b < valid; b++)
+			{
+				Vec3 nb = t_vecs[b].normalize();
+				Vec3 diff = na - nb;
+				Vec3 perp = diff - t_long * diff.dot(t_long);
+				float spread = perp.length_sq();
+				if (spread > best_spread)
+				{
+					best_spread = spread;
+					best_a = a;
+					best_b = b;
+				}
+			}
+		}
+
+		Vec3 t_raw_across = t_vecs[best_a].normalize() - t_vecs[best_b].normalize();
+		Vec3 s_raw_across = s_vecs[best_a].normalize() - s_vecs[best_b].normalize();
+		Vec3 t_acr_proj = t_raw_across - t_long * t_raw_across.dot(t_long);
+		Vec3 s_acr_proj = s_raw_across - s_long * s_raw_across.dot(s_long);
+		if (t_acr_proj.length() < 1.0e-4f || s_acr_proj.length() < 1.0e-4f) continue;
+
+		Vec3 t_across = t_acr_proj.normalize();
+		Vec3 s_across = s_acr_proj.normalize();
+		Vec3 t_palm_raw = t_long.cross(t_across);
+		Vec3 s_palm_raw = s_long.cross(s_across);
+		if (t_palm_raw.length() < 1.0e-4f || s_palm_raw.length() < 1.0e-4f) continue;
+
+		Vec3 t_palm = t_palm_raw.normalize();
+		Vec3 s_palm = s_palm_raw.normalize();
+
+		Quaternionf q_src = quat_from_basis(s_long, s_across, s_palm).normalize();
+		Quaternionf q_tgt = quat_from_basis(t_long, t_across, t_palm).normalize();
+		Quaternionf q_hand = q_tgt.mul(q_src.invert()).normalize();
+
+		for (sz d = 0; d < count; d++)
+		{
+			foreach (tj : chains[d])
+			{
+				digit_hub[tj] = (int)t_hub;
+				digit_frame[tj] = q_hand;
+			}
+		}
+	}
+}
 
 struct ClipNodeTransform @local
 {

@@ -9,10 +9,12 @@ module rig;
 
 import std::collections::list;
 import std::math;
+import std::math::quaternion;
 import std::math::vector;
 import std::sort;
 
 alias MatchUszList = List {usz};
+alias MatchChainList = List {MatchUszList};
 
 <* Weight of normalized offset distance relative to arc-length mismatch. *>
 const float MATCH_POSITION_WEIGHT = 0.25f;
@@ -350,11 +352,297 @@ fn int[] match_skeletons(
 		map[t] = (int)found_s;
 	}
 
+	refine_digit_clusters(target, target_names, source, source_names, source_moved, map);
+
 	usz total_mapped = 0;
 	foreach (int mapped : map) if (mapped >= 0) total_mapped++;
 
 	if (out_usable) *out_usable = shape_usable || total_mapped * 3 >= tgt_count * 2;
 	return map;
+}
+
+enum FingerKind : char @local
+{
+	NONE,
+	THUMB,
+	INDEX,
+	MIDDLE,
+	RING,
+	PINKY,
+}
+
+fn bool str_contains_ci(String hay, String needle) @local
+{
+	if (needle.len == 0) return true;
+	if (hay.len < needle.len) return false;
+	usz limit = hay.len - needle.len + 1;
+	for (usz i = 0; i < limit; i++)
+	{
+		bool match = true;
+		for (usz j = 0; j < needle.len; j++)
+		{
+			char a = hay[i + j];
+			char b = needle[j];
+			if (a >= 'A' && a <= 'Z') a += 32;
+			if (b >= 'A' && b <= 'Z') b += 32;
+			if (a != b)
+			{
+				match = false;
+				break;
+			}
+		}
+		if (match) return true;
+	}
+	return false;
+}
+
+fn FingerKind classify_finger(String name) @local
+{
+	if (str_contains_ci(name, "thumb")) return THUMB;
+	if (str_contains_ci(name, "index") || str_contains_ci(name, "pointer")) return INDEX;
+	if (str_contains_ci(name, "middle")) return MIDDLE;
+	if (str_contains_ci(name, "ring")) return RING;
+	if (str_contains_ci(name, "pinky") || str_contains_ci(name, "little")) return PINKY;
+	return NONE;
+}
+
+fn bool is_tip_null_name(String name) @local
+	=> str_contains_ci(name, "_null")
+		|| str_contains_ci(name, "_end")
+		|| str_contains_ci(name, "_tip")
+		|| str_contains_ci(name, "_nub");
+
+fn bool collect_digit_chain(Skeleton* skel, usz start, usz hub, float min_arc, float max_arc, MatchUszList* out) @private
+{
+	out.clear();
+	usz cur = start;
+	usz prev = hub;
+	float arc = 0.0f;
+	usz count = skel.len();
+
+	for (usz step = 0; step < count; step++)
+	{
+		arc += (skel.joints[cur] - skel.joints[prev]).length();
+		if (arc > max_arc) return false;
+		out.push(cur);
+
+		usz kids = 0;
+		usz only = 0;
+		for (usz j = 0; j < count; j++)
+		{
+			if (skel.parents[j] != (int)cur) continue;
+			only = j;
+			kids++;
+		}
+		if (kids >= 2) return false;
+		if (kids == 0) break;
+		prev = cur;
+		cur = only;
+	}
+	return arc > min_arc && out.len() > 0;
+}
+
+fn void collect_digit_chains_under(Skeleton* skel, usz hub, float min_arc, float max_arc, MatchChainList* chains) @local
+{
+	chains.clear();
+	usz count = skel.len();
+	for (usz j = 0; j < count; j++)
+	{
+		if (skel.parents[j] != (int)hub) continue;
+		MatchUszList chain;
+		chain.tinit();
+		if (collect_digit_chain(skel, j, hub, min_arc, max_arc, &chain))
+		{
+			chains.push(chain);
+		}
+	}
+}
+
+fn FingerKind classify_chain(MatchUszList* chain, String[] names) @local
+{
+	foreach (j : *chain)
+	{
+		if (j >= names.len) continue;
+		FingerKind k = classify_finger(names[j]);
+		if (k != NONE) return k;
+	}
+	return NONE;
+}
+
+fn void refine_digit_clusters(
+	Skeleton* target,
+	String[] target_names,
+	Skeleton* source,
+	String[] source_names,
+	float[] source_moved,
+	int[] map) @local => @pool()
+{
+	usz tgt_count = target.len();
+	usz src_count = source.len();
+	float tgt_h = target.height();
+	float src_h = source.height();
+	if (tgt_h <= MATCH_FLAT || src_h <= MATCH_FLAT) return;
+
+	float t_min_arc = 0.015f * tgt_h;
+	float t_max_arc = 0.18f * tgt_h;
+	float s_min_arc = 0.015f * src_h;
+	float s_max_arc = 0.22f * src_h;
+	float twist_dist = 0.06f * src_h;
+
+	MatchChainList t_chains;
+	MatchChainList s_chains;
+	t_chains.tinit();
+	s_chains.tinit();
+
+	for (usz t_hub = 0; t_hub < tgt_count; t_hub++)
+	{
+		if (map[t_hub] < 0) continue;
+
+		collect_digit_chains_under(target, t_hub, t_min_arc, t_max_arc, &t_chains);
+		if (t_chains.len() < 2) continue;
+
+		usz s_hub = (usz)map[t_hub];
+		collect_digit_chains_under(source, s_hub, s_min_arc, s_max_arc, &s_chains);
+		if (s_chains.len() < 2)
+		{
+			// Handle a wrist-twist bone between the mapped joint and the actual palm hub.
+			usz kids = 0;
+			usz only = 0;
+			for (usz j = 0; j < src_count; j++)
+			{
+				if (source.parents[j] != (int)s_hub) continue;
+				only = j;
+				kids++;
+			}
+			if (kids == 1 && (source.joints[only] - source.joints[s_hub]).length() <= twist_dist)
+			{
+				collect_digit_chains_under(source, only, s_min_arc, s_max_arc, &s_chains);
+				if (s_chains.len() >= 2)
+				{
+					s_hub = only;
+					map[t_hub] = (int)s_hub;
+				}
+			}
+			if (s_chains.len() < 2) continue;
+		}
+
+		sz tn = t_chains.len();
+		sz sn = s_chains.len();
+		FingerKind[] t_kinds = alloc::new_array(tmem, FingerKind, tn);
+		FingerKind[] s_kinds = alloc::new_array(tmem, FingerKind, sn);
+		int[] pair_of = alloc::new_array(tmem, int, tn);
+		bool[] s_used = alloc::new_array(tmem, bool, sn);
+		pair_of[:tn] = -1;
+
+		for (sz i = 0; i < tn; i++) t_kinds[i] = classify_chain(&t_chains[i], target_names);
+		for (sz i = 0; i < sn; i++) s_kinds[i] = classify_chain(&s_chains[i], source_names);
+
+		sz paired = 0;
+		// Pass 1: pair by canonical finger name.
+		for (sz i = 0; i < tn; i++)
+		{
+			if (t_kinds[i] == NONE) continue;
+			for (sz j = 0; j < sn; j++)
+			{
+				if (s_used[j] || s_kinds[j] != t_kinds[i]) continue;
+				pair_of[i] = (int)j;
+				s_used[j] = true;
+				paired++;
+				break;
+			}
+		}
+
+		// Pass 2: hand-local geometry fallback for any remaining unpaired chains.
+		if (paired < tn && paired < sn)
+		{
+			Vec3 t_sum = { 0, 0, 0 };
+			Vec3 s_sum = { 0, 0, 0 };
+			Vec3[] t_dirs = alloc::new_array(tmem, Vec3, tn);
+			Vec3[] s_dirs = alloc::new_array(tmem, Vec3, sn);
+			for (sz i = 0; i < tn; i++)
+			{
+				usz tip = t_chains[i][^1];
+				Vec3 v = target.joints[tip] - target.joints[t_hub];
+				t_dirs[i] = v.length_sq() > 1.0e-12f ? v.normalize() : (Vec3){ 0, 0, 0 };
+				t_sum += v;
+			}
+			for (sz j = 0; j < sn; j++)
+			{
+				usz tip = s_chains[j][^1];
+				Vec3 v = source.joints[tip] - source.joints[s_hub];
+				s_dirs[j] = v.length_sq() > 1.0e-12f ? v.normalize() : (Vec3){ 0, 0, 0 };
+				s_sum += v;
+			}
+			if (t_sum.length_sq() > 1.0e-12f && s_sum.length_sq() > 1.0e-12f)
+			{
+				Quaternionf align = bone_carry(s_sum.normalize(), t_sum.normalize());
+				while (true)
+				{
+					float best_dot = 0.3f;
+					sz best_i = -1;
+					sz best_j = -1;
+					for (sz i = 0; i < tn; i++)
+					{
+						if (pair_of[i] >= 0 || t_dirs[i].length_sq() < 1.0e-12f) continue;
+						for (sz j = 0; j < sn; j++)
+						{
+							if (s_used[j] || s_dirs[j].length_sq() < 1.0e-12f) continue;
+							float d = t_dirs[i].dot(align.rotate_vec3(s_dirs[j]));
+							if (d > best_dot)
+							{
+								best_dot = d;
+								best_i = i;
+								best_j = j;
+							}
+						}
+					}
+					if (best_i < 0) break;
+					pair_of[best_i] = (int)best_j;
+					s_used[best_j] = true;
+					paired++;
+				}
+			}
+		}
+
+		if (paired == 0) continue;
+
+		// Clear stale scrambled mappings inside this hand before applying the refined pairing.
+		for (sz i = 0; i < tn; i++)
+		{
+			foreach (tj : t_chains[i]) map[tj] = -1;
+		}
+
+		for (sz i = 0; i < tn; i++)
+		{
+			if (pair_of[i] < 0) continue;
+			MatchUszList* tc = &t_chains[i];
+			MatchUszList* sc = &s_chains[(sz)pair_of[i]];
+
+			sz start_idx = 0;
+			sz end_idx = sc.len();
+			sz t_len = tc.len();
+
+			while (end_idx > start_idx && (end_idx - start_idx) > t_len)
+			{
+				usz last = (*sc)[end_idx - 1];
+				bool is_null = last < source_names.len && is_tip_null_name(source_names[last]);
+				bool is_still = last < source_moved.len && source_moved[last] < 0.01f;
+				if (!is_null && !is_still) break;
+				end_idx--;
+			}
+			// Drop leading metacarpal stubs (e.g. MHR pinky0/thumb0); their motion folds into joint 0.
+			while ((end_idx - start_idx) > t_len && (end_idx - start_idx) >= 4)
+			{
+				start_idx++;
+			}
+
+			sz copy_len = math::min(t_len, end_idx - start_idx);
+			for (sz k = 0; k < copy_len; k++)
+			{
+				map[(*tc)[k]] = (int)(*sc)[start_idx + k];
+			}
+		}
+	}
 }
 
 fn void tally(MatchShape plan, JointMatch* found) @local
