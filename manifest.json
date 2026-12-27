@@ -1,0 +1,14 @@
+{
+	"provides": "rig",
+	"version": "0.1.0",
+	"sources": ["src/**"],
+	"dependencies": ["collision", "gltf"],
+	"targets": {
+		"android-aarch64": {},
+		"macos-x64": {},
+		"macos-aarch64": {},
+		"linux-x64": {},
+		"linux-aarch64": {},
+		"windows-x64": {}
+	}
+}

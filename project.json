@@ -1,0 +1,19 @@
+{
+	"langrev": "1",
+	"warnings": ["no-unused"],
+	"authors": [],
+	"version": "0.1.0",
+	"dependency-search-paths": [],
+	"dependencies": ["collision", "gltf"],
+	"features": [],
+	"wincrt": "dynamic",
+	"script-dir": "./",
+	"sources": ["src/**"],
+	"test-sources": ["test/**"],
+	"targets": {
+		"rig": {
+			"type": "static-lib"
+		}
+	},
+	"output": "./build"
+}
