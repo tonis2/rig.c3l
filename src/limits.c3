@@ -336,7 +336,17 @@ fn JointLimitFrame frame_along(Vec3 direction, uint direction_dot = 0) @private
 	return frame_from_seed(y, frame_seed(y), direction_dot);
 }
 
-fn bool knuckle_line(Skeleton* skeleton, usz joint, Vec3* across) @private
+<*
+ Compute the unit line running across a digit joint's hand knuckles so X rotation bends
+ fingers toward the palm. Returns false when `joint` is not a digit or has fewer than two chains.
+
+ @param [&in] skeleton : "Model-space skeleton"
+ @param joint : "Candidate digit joint index"
+ @param [&out] across : "Receives the unit knuckle line direction"
+
+ @return "True when a valid knuckle line was found"
+*>
+fn bool knuckle_line(Skeleton* skeleton, usz joint, Vec3* across)
 {
 	usz count = skeleton.len();
 	if (joint >= count) return false;
