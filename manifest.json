@@ -9,6 +9,7 @@
 		"macos-aarch64": {},
 		"linux-x64": {},
 		"linux-aarch64": {},
-		"windows-x64": {}
+		"windows-x64": {},
+		"wasm32": {}
 	}
 }

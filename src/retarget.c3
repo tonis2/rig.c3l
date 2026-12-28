@@ -864,7 +864,7 @@ fn void clip_collect_joints(gltf::GltfStream* stream, uint index, int enclosing,
 		joint_parent[*joints] = enclosing;
 		(*joints)++;
 	}
-	foreach (child : stream.gltf.nodes[index].children)
+	foreach (child : stream.gltf.nodes[(sz)index].children)
 	{
 		clip_collect_joints(stream, child, here, wanted, joint_node, joint_parent, joints);
 	}
@@ -879,10 +879,10 @@ fn void? clip_sample_times(gltf::GltfStream* stream, gltf::Animation anim, GltfC
 	foreach (channel : anim.channels)
 	{
 		if (channel.target.path == gltf::AnimationProperty.POINTER) continue;
-		gltf::AnimationSampler sampler = anim.samplers[channel.sampler];
+		gltf::AnimationSampler sampler = anim.samplers[(sz)channel.sampler];
 		if (sampler.interpolation == gltf::Interpolation.STEP) tally.stepped = true;
 		if (sampler.interpolation == gltf::Interpolation.CUBICSPLINE) tally.cubic = true;
-		gltf::Accessor input = stream.gltf.accessors[sampler.input];
+		gltf::Accessor input = stream.gltf.accessors[(sz)sampler.input];
 		if (input.data_type != gltf::DataType.FLOAT) return CLIP_SAMPLER_UNSUPPORTED~;
 		for (usz k = 0; k < (usz)input.count; k++) gathered.push(stream.@cast_buffer(input, (sz)k, float));
 	}
@@ -919,7 +919,7 @@ fn void clip_apply_channels(gltf::GltfStream* stream, gltf::Animation anim, floa
 		if (channel.target.path == gltf::AnimationProperty.POINTER) continue;
 		uint node = channel.target.node;
 		if (node >= local.len) continue;
-		gltf::AnimationSampler sampler = anim.samplers[channel.sampler];
+		gltf::AnimationSampler sampler = anim.samplers[(sz)channel.sampler];
 		switch (channel.target.path)
 		{
 			case TRANSLATION:
@@ -936,8 +936,8 @@ fn void clip_apply_channels(gltf::GltfStream* stream, gltf::Animation anim, floa
 
 fn Vec4 clip_sample_at(gltf::GltfStream* stream, gltf::AnimationSampler sampler, float time, bool rotation) @local
 {
-	gltf::Accessor input = stream.gltf.accessors[sampler.input];
-	gltf::Accessor output = stream.gltf.accessors[sampler.output];
+	gltf::Accessor input = stream.gltf.accessors[(sz)sampler.input];
+	gltf::Accessor output = stream.gltf.accessors[(sz)sampler.output];
 	usz keys = (usz)input.count;
 	if (keys == 0) return { 0, 0, 0, 0 };
 	bool cubic = sampler.interpolation == gltf::Interpolation.CUBICSPLINE;
