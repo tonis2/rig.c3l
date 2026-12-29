@@ -1003,3 +1003,304 @@ fn void test_retarget_aim_alignment_points_to_plus_z() @test
 	float yaw_err = math::abs(math::atan2(d.x, d.z));
 	test::lt(yaw_err, 1.0e-4f);
 }
+
+fn void test_from_rotation_vector_roundtrip() @test
+{
+	Vec3[4] axes = { { 1, 0, 0 }, { 0, 1, 0 }, { 1, 2, -1 }, { 0, 0, 1 } };
+	float[4] angles = { 0.0f, 1.0e-10f, 0.73f, 2.4f };
+	foreach (usz i, axis : axes)
+	{
+		Quaternionf q = quaternion::from_axis_angle{float}(axis.normalize(), angles[i]).normalize();
+		Vec3 rv = rig::rotation_vector(q);
+		Quaternionf back = rig::from_rotation_vector(rv);
+		test::eq_approx(math::abs(q.v.dot(back.v)), 1.0f, delta: 1.0e-5f);
+	}
+}
+
+fn void test_smooth_poses_removes_jitter_and_holds_contacts() @test
+{
+	String[2] names = { "arm", "foot" };
+	const usz N = 61;
+	float duration = 1.0f;
+	float[N] times;
+	rig::Pose[N] poses;
+	for (usz s = 0; s < N; s++)
+	{
+		float t = duration * (float)s / (float)(N - 1);
+		times[s] = t;
+		poses[s] = rig::rest_pose(mem, 2);
+		float jitter = (s % 2 == 0) ? 0.08f : -0.08f;
+		float ang = 0.4f * (float)math::sin(t * 2.0f * (float)math::PI) + jitter;
+		poses[s].turn(0, { 1, 0, 0 }, ang);
+		poses[s].turn(1, { 1, 0, 0 }, ang);
+	}
+	defer foreach (&p : poses) p.free(mem);
+
+	rig::FootContact[1] feet = { { .joint = "foot", .down = 0.0f, .up = 0.5f } };
+	rig::GroundSpec ground = { .feet = feet[..] };
+	float held_before = rig::rotation_vector(poses[15].rotations[1]).x;
+	float free_before = rig::rotation_vector(poses[45].rotations[1]).x;
+	float arm_step_before = 0.0f;
+	for (usz s = 10; s < 50; s++)
+	{
+		arm_step_before = math::max(arm_step_before, math::abs(rig::rotation_vector(poses[s].rotations[0]).x - rig::rotation_vector(poses[s + 1].rotations[0]).x));
+	}
+
+	rig::smooth_poses(mem, names[..], times[..], poses[..], duration, true, {
+		.window = 0.1f,
+		.hold_contacts = true,
+		.ground = ground,
+	});
+
+	float arm_step_after = 0.0f;
+	for (usz s = 10; s < 50; s++)
+	{
+		arm_step_after = math::max(arm_step_after, math::abs(rig::rotation_vector(poses[s].rotations[0]).x - rig::rotation_vector(poses[s + 1].rotations[0]).x));
+	}
+	test::lt(arm_step_after, arm_step_before * 0.4f);
+
+	// Foot stays untouched during its planted window [0, 0.5] and is smoothed while swinging.
+	test::eq_approx(rig::rotation_vector(poses[15].rotations[1]).x, held_before, delta: 1.0e-5f);
+	test::gt(math::abs(rig::rotation_vector(poses[45].rotations[1]).x - free_before), 0.02f);
+
+	// Loop wrapping keeps endpoints close to each other.
+	float seam_gap = math::abs(rig::rotation_vector(poses[0].rotations[0]).x - rig::rotation_vector(poses[N - 1].rotations[0]).x);
+	test::lt(seam_gap, 0.02f);
+}
+
+fn void test_remove_root_motion_poses_pinned_yaw_and_on_root() @test
+{
+	Vec3[3] jts = {
+		{ 0.0f, 0.0f, 0.0f },   // 0 root
+		{ 0.0f, 0.90f, 0.0f },  // 1 hips
+		{ 0.0f, 1.40f, 0.0f },  // 2 chest
+	};
+	int[3] parents = { -1, 0, 1 };
+	String[3] names = { "root", "hips", "chest" };
+	rig::Skeleton skel = { .joints = jts[..], .parents = parents[..] };
+
+	float[5] times = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+	rig::Pose[5] in_place;
+	rig::Pose[5] on_root;
+	for (usz s = 0; s < 5; s++)
+	{
+		float u = times[s];
+		in_place[s] = rig::rest_pose(mem, 3);
+		in_place[s].move(1, { 0.1f * (float)math::sin(u * (float)math::PI), 0.03f * u, 0.6f * u });
+		in_place[s].turn(1, { 0, 1, 0 }, 0.8f * u);
+		on_root[s] = in_place[s].copy(mem);
+	}
+	defer foreach (&p : in_place) p.free(mem);
+	defer foreach (&p : on_root) p.free(mem);
+
+	test::@check(rig::remove_root_motion_poses(&skel, names[..], times[..], in_place[..], {
+		.mode = IN_PLACE,
+		.turning = true,
+		.pinned = true,
+	}));
+	for (usz s = 0; s < 5; s++)
+	{
+		Vec3 at;
+		Quaternionf turn;
+		rig::joint_world(&skel, &in_place[s], 1, &at, &turn);
+		test::eq_approx(at.x, 0.0f, delta: 1.0e-4f);
+		test::eq_approx(at.z, 0.0f, delta: 1.0e-4f);
+		// Vertical bob is preserved when vertical=false.
+		float expect_y = 0.90f + 0.03f * times[s];
+		test::eq_approx(at.y, expect_y, delta: 1.0e-4f);
+		test::lt(math::abs(turn.v.y), 1.0e-4f);
+	}
+
+	test::@check(rig::remove_root_motion_poses(&skel, names[..], times[..], on_root[..], {
+		.mode = ON_ROOT,
+		.turning = true,
+		.pinned = true,
+	}));
+	Vec3 root_end;
+	Quaternionf root_turn;
+	rig::joint_world(&skel, &on_root[4], 0, &root_end, &root_turn);
+	test::eq_approx(root_end.z, 0.6f, delta: 1.0e-4f);
+	test::eq_approx(math::abs(root_turn.v.dot(quaternion::from_axis_angle{float}({ 0, 1, 0 }, 0.8f).v)), 1.0f, delta: 1.0e-4f);
+}
+
+fn void test_level_poses_roll_upright_and_skips_prone() @test
+{
+	Vec3[4] jts = {
+		{ 0.0f, 0.90f, 0.0f },  // 0 hips
+		{ 0.0f, 1.65f, 0.0f },  // 1 head
+		{ 0.12f, 0.05f, 0.0f }, // 2 foot_L
+		{ -0.12f, 0.05f, 0.0f },// 3 foot_R
+	};
+	int[4] parents = { -1, 0, 0, 0 };
+	String[4] names = { "hips", "head", "foot_L", "foot_R" };
+	rig::Skeleton skel = { .joints = jts[..], .parents = parents[..] };
+
+	// Constant -8 deg sideways roll + +10 deg forward pitch.
+	Quaternionf tilt_roll = quaternion::from_axis_angle{float}({ 0, 0, 1 }, 0.14f);
+	Quaternionf tilt_pitch = quaternion::from_axis_angle{float}({ 1, 0, 0 }, 0.17f);
+	Quaternionf tilted = tilt_roll.mul(tilt_pitch).normalize();
+	rig::Pose[3] roll_poses;
+	rig::Pose[3] up_poses;
+	rig::Pose[3] prone_poses;
+	for (usz s = 0; s < 3; s++)
+	{
+		roll_poses[s] = rig::rest_pose(mem, 4);
+		roll_poses[s].rotations[0] = tilted;
+		up_poses[s] = roll_poses[s].copy(mem);
+		prone_poses[s] = rig::rest_pose(mem, 4);
+		prone_poses[s].rotations[0] = quaternion::from_axis_angle{float}({ 1, 0, 0 }, 1.45f);
+	}
+	defer foreach (&p : roll_poses) p.free(mem);
+	defer foreach (&p : up_poses) p.free(mem);
+	defer foreach (&p : prone_poses) p.free(mem);
+
+	rig::level_poses(&skel, names[..], roll_poses[..], ROLL);
+	Vec3 up_r = roll_poses[1].rotations[0].rotate_vec3({ 0, 1, 0 });
+	test::lt(math::abs(math::atan2(up_r.x, up_r.y)), 0.005f);
+	// ROLL preserves forward pitch.
+	test::gt(math::abs(math::atan2(up_r.z, up_r.y)), 0.12f);
+
+	rig::level_poses(&skel, names[..], up_poses[..], UPRIGHT);
+	Vec3 up_u = up_poses[1].rotations[0].rotate_vec3({ 0, 1, 0 });
+	test::lt(math::abs(math::atan2(up_u.x, up_u.y)), 1.0e-3f);
+	test::lt(math::abs(math::atan2(up_u.z, up_u.y)), 1.0e-3f);
+
+	Quaternionf prone_before = prone_poses[0].rotations[0];
+	rig::level_poses(&skel, names[..], prone_poses[..], UPRIGHT);
+	test::eq_approx(math::abs(prone_poses[0].rotations[0].v.dot(prone_before.v)), 1.0f, delta: 1.0e-5f);
+}
+
+fn void test_ground_poses_toe_off_and_smooth_flight() @test
+{
+	Vec3[7] joints = {
+		{ 0.0f, 0.90f, 0.0f },   // 0 hips
+		{ 0.10f, 0.86f, 0.0f },  // 1 thigh_L
+		{ 0.10f, 0.46f, 0.0f },  // 2 shin_L
+		{ 0.10f, 0.06f, 0.0f },  // 3 ankle_L
+		{ 0.10f, 0.02f, 0.12f }, // 4 toe_L
+		{ -0.10f, 0.86f, 0.0f }, // 5 thigh_R
+		{ -0.10f, 0.06f, 0.0f }, // 6 ankle_R
+	};
+	int[7] parents = { -1, 0, 1, 2, 3, 0, 5 };
+	String[7] names = { "hips", "thigh_L", "shin_L", "ankle_L", "toe_L", "thigh_R", "ankle_R" };
+	rig::Skeleton skel = { .joints = joints[..], .parents = parents[..] };
+
+	// 1. Toe-off detection: ankle_L rises while toe_L remains near floor, so detect_foot_contacts stays planted.
+	rig::Pose[8] toe_frames;
+	for (usz s = 0; s < 8; s++)
+	{
+		toe_frames[s] = rig::rest_pose(mem, 7);
+		toe_frames[s].turn(5, { 1, 0, 0 }, -0.6f); // lift right foot out of the way
+		if (s >= 2 && s <= 5)
+		{
+			// Roll heel up around ankle/toe so ankle rises > 0.04m while toe stays low.
+			toe_frames[s].offsets[0].y = 0.05f;
+			toe_frames[s].turn(3, { 1, 0, 0 }, 0.45f);
+		}
+	}
+	defer foreach (&p : toe_frames) p.free(mem);
+	rig::GroundSpec detected = rig::detect_foot_contacts(mem, &skel, names[..], toe_frames[..], false);
+	defer detected.free(mem);
+	test::@check(detected.solves());
+	test::@check(detected.feet[0].planted(0.5f));
+
+	// 2. Smooth flight grounding: planted frames sink -0.06m (leg mismatch), mid flight must not jump back to 0.
+	float[5] times = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+	rig::Pose[5] run_frames;
+	for (usz s = 0; s < 5; s++)
+	{
+		run_frames[s] = rig::rest_pose(mem, 7);
+		run_frames[s].offsets[0].y = 0.06f; // floating 6cm above rest
+		if (s == 2)
+		{
+			// Both feet lifted high in flight.
+			run_frames[s].turn(1, { 1, 0, 0 }, -0.5f);
+			run_frames[s].turn(5, { 1, 0, 0 }, -0.5f);
+		}
+	}
+	defer foreach (&p : run_frames) p.free(mem);
+	rig::FootContact[1] feet = { { .joint = "ankle_L", .down = 0.0f, .up = 0.3f } };
+	rig::GroundSpec ground = { .feet = feet[..] };
+	rig::ground_poses(mem, &skel, names[..], ground, times[..], run_frames[..], 1.0f, true);
+	// Planted frame drops -0.06 to 0.0; flight frame carries the baseline lift smoothly instead of staying at +0.06.
+	test::eq_approx(run_frames[0].offsets[0].y, 0.0f, delta: 1.0e-3f);
+	test::eq_approx(run_frames[2].offsets[0].y, 0.0f, delta: 1.0e-3f);
+}
+
+fn void test_retarget_clip_with_optimize_options() @test
+{
+	Vec3[4] jts = {
+		{ 0.0f, 0.90f, 0.0f },  // 0 hips
+		{ 0.0f, 1.65f, 0.0f },  // 1 head
+		{ 0.12f, 0.05f, 0.0f }, // 2 foot_L
+		{ -0.12f, 0.05f, 0.0f },// 3 foot_R
+	};
+	int[4] parents = { -1, 0, 0, 0 };
+	String[4] names = { "hips", "head", "foot_L", "foot_R" };
+	rig::Skeleton skel = { .joints = jts[..], .parents = parents[..] };
+
+	const usz N = 25;
+	rig::SourceClip clip = {
+		.name = ((String)"walk").copy(mem),
+		.duration = 1.0f,
+		.loop = true,
+		.rest = { .joints = alloc::new_array(mem, Vec3, 4), .parents = alloc::new_array(mem, int, 4) },
+		.joint_names = alloc::new_array(mem, String, 4),
+		.bone_dirs = skel.bone_directions(mem),
+		.times = alloc::new_array(mem, float, (sz)N),
+		.turns = alloc::new_array(mem, Quaternionf, (sz)(N * 4)),
+		.slides = alloc::new_array(mem, Vec3, (sz)(N * 4)),
+		.has_rotation = alloc::new_array(mem, bool, 4),
+		.has_translation = alloc::new_array(mem, bool, 4),
+		.moved = alloc::new_array(mem, float, 4),
+	};
+	defer clip.free(mem);
+	clip.rest.joints[:4] = jts[..];
+	clip.rest.parents[:4] = parents[..];
+	for (usz i = 0; i < 4; i++) clip.joint_names[i] = names[i].copy(mem);
+	foreach (&q : clip.turns) *q = quaternion::IDENTITY;
+	for (usz s = 0; s < N; s++)
+	{
+		float u = (float)s / (float)(N - 1);
+		clip.times[s] = u;
+		float jitter = (s % 2 == 0) ? 0.05f : -0.05f;
+		// Sideways roll bias + jitter + horizontal XZ surge.
+		clip.turns[s * 4 + 0] = quaternion::from_axis_angle{float}({ 0, 0, 1 }, 0.14f + jitter);
+		clip.slides[s * 4 + 0] = { 0.08f * (float)math::sin(u * (float)math::PI), 0.0f, 0.10f * (float)math::sin(u * 2.0f * (float)math::PI) };
+	}
+	clip.has_rotation[0] = true;
+	clip.has_translation[0] = true;
+	clip.moved[0] = 0.2f;
+
+	rig::RetargetResult res = rig::retarget_clip(mem, &clip, &skel, names[..], {
+		.auto_ground = true,
+		.optimize = {
+			.remove_translation = true,
+			.remove_rotation = true,
+			.remove_jitter = true,
+			.level = ROLL,
+		},
+	})!!;
+	defer res.free(mem);
+
+	float sum_x = 0.0f;
+	float sum_y = 0.0f;
+	float max_step = 0.0f;
+	float start_x = res.poses[0].offsets[0].x;
+	float start_z = res.poses[0].offsets[0].z;
+	for (usz s = 0; s < N; s++)
+	{
+		test::eq_approx(res.poses[s].offsets[0].x, start_x, delta: 1.0e-4f);
+		test::eq_approx(res.poses[s].offsets[0].z, start_z, delta: 1.0e-4f);
+		Vec3 up = res.poses[s].rotations[0].rotate_vec3({ 0, 1, 0 });
+		sum_x += up.x;
+		sum_y += up.y;
+		if (s > 0)
+		{
+			float dot = math::clamp(math::abs(res.poses[s].rotations[0].v.dot(res.poses[s - 1].rotations[0].v)), 0.0f, 1.0f);
+			max_step = math::max(max_step, 2.0f * (float)math::acos(dot));
+		}
+	}
+	test::lt(math::abs(math::atan2(sum_x, sum_y)), 0.02f);
+	test::lt(max_step, 0.04f);
+}

@@ -105,6 +105,7 @@ struct RetargetOptions
 	bool close_loop;        // symmetrically blend end->start seam across cyclic clips
 	String aim_from;        // optional joint name for aim yaw start (e.g. "wrist_R")
 	String aim_to;          // optional joint name for aim yaw end (e.g. "wrist_L")
+	OptimizeOptions optimize; // optional smoothing, root-motion removal, and tilt leveling
 }
 
 <* Retargeted animation baked into per-sample target `Pose` frames. *>
@@ -583,6 +584,12 @@ fn RetargetResult? retarget_clip(
 		res.poses[s] = pose;
 	}
 
+	if (opts.optimize.active())
+	{
+		GroundSpec hold_ground = opts.ground.solves() ? opts.ground : (GroundSpec){};
+		optimize_poses(allocator, target, target_names, res.times, res.poses, res.duration, res.loop, opts.optimize, hold_ground, opts.pins);
+	}
+
 	if (opts.ground.solves())
 	{
 		res.ground = opts.ground.copy(allocator);
@@ -597,16 +604,16 @@ fn RetargetResult? retarget_clip(
 
 	bool do_ground = res.ground.solves();
 	bool do_pins = opts.pins.len > 0;
-	if (do_ground || do_pins)
+	if (do_ground)
+	{
+		ground_poses(allocator, target, target_names, res.ground, res.times, res.poses, res.duration, res.loop);
+	}
+	if (do_pins)
 	{
 		for (usz s = 0; s < samples; s++)
 		{
 			float t = res.times[s];
-			float phase = res.duration > 0.0f
-				? (!res.loop && t >= res.duration ? 1.0f : (t / res.duration - math::floor(t / res.duration)))
-				: 0.0f;
-			if (do_ground) ground_pose(allocator, target, target_names, res.ground, &res.poses[s], phase);
-			if (do_pins) pin_pose(allocator, target, target_names, opts.pins, t, res.duration, res.loop, &res.poses[s], tgt_height, clamp_fn, &clamp_ctx);
+			pin_pose(allocator, target, target_names, opts.pins, t, res.duration, res.loop, &res.poses[s], tgt_height, clamp_fn, &clamp_ctx);
 		}
 	}
 

@@ -179,6 +179,15 @@ fn Vec3 rotation_vector(Quaternionf q)
 	return axis * (angle / s);
 }
 
+<* Convert a rotation vector (`axis * angle`, radians) back to a unit quaternion. *>
+fn Quaternionf from_rotation_vector(Vec3 v)
+{
+	float angle = v.length();
+	if (angle < 1.0e-9f) return ((Quaternionf){ .v = { v.x * 0.5f, v.y * 0.5f, v.z * 0.5f, 1.0f } }).normalize();
+	float s = (float)math::sin(angle * 0.5f) / angle;
+	return ((Quaternionf){ .v = { v.x * s, v.y * s, v.z * s, (float)math::cos(angle * 0.5f) } }).normalize();
+}
+
 // --- Pin IK specification & solver ---
 
 <* Joint position/orientation constraint active over `[from, to]` seconds (positions in rig heights). *>

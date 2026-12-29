@@ -245,6 +245,217 @@ fn void ground_pose(
 	}
 }
 
+<* Return minimum vertical clearance across `top` and all descendant foot joints (respecting `level.shift`). *>
+fn float foot_min_clearance(Skeleton* skeleton, Matrix4f[] palette, usz top, GroundFloor level) @local
+{
+	float lowest = joint_clearance(skeleton, palette, top, level);
+	usz count = skeleton.len();
+	for (usz j = 0; j < count; j++)
+	{
+		if (j == top || !joint_under(skeleton, top, j)) continue;
+		float clear = skeleton.joints[j].transform(palette[j]).y - (skeleton.joints[j].y + level.shift);
+		if (clear < lowest) lowest = clear;
+	}
+	return lowest;
+}
+
+<*
+ Ground an entire sequence of `poses` continuously across stance and flight frames.
+
+ Unlike per-frame `ground_pose`, airborne frames smoothly interpolate the vertical baseline
+ shift between neighboring planted frames instead of dropping to zero, preventing artificial
+ hops caused by source/target leg-proportion offsets.
+
+ @param [&inout] allocator : "Scratch allocator"
+ @param [&in] skeleton : "Target skeleton"
+ @param [in] names : "Joint names parallel to `skeleton.joints`"
+ @param ground : "Contact specification"
+ @param [in] times : "Sample timestamps matching `poses.len`"
+ @param [inout] poses : "Poses updated in place"
+ @param duration : "Total clip duration in seconds"
+ @param loop : "True when clip wraps around the loop seam"
+*>
+fn void ground_poses(
+	Allocator allocator,
+	Skeleton* skeleton,
+	String[] names,
+	GroundSpec ground,
+	float[] times,
+	Pose[] poses,
+	float duration,
+	bool loop)
+{
+	usz count = skeleton.len();
+	usz samples = poses.len;
+	if (!ground.solves() || count == 0 || samples == 0 || times.len != samples) return;
+
+	usz[] contact = alloc::new_array(allocator, usz, (sz)ground.feet.len);
+	bool[] down = alloc::new_array(allocator, bool, (sz)ground.feet.len);
+	bool[] has_root = alloc::new_array(allocator, bool, (sz)samples);
+	bool[] is_planted = alloc::new_array(allocator, bool, (sz)samples);
+	usz[] roots = alloc::new_array(allocator, usz, (sz)samples);
+	float[] stance_lift = alloc::new_array(allocator, float, (sz)samples);
+	float[] flight_lift = alloc::new_array(allocator, float, (sz)samples);
+	float[] sunk = alloc::new_array(allocator, float, (sz)samples);
+	defer
+	{
+		alloc::free(allocator, contact);
+		alloc::free(allocator, down);
+		alloc::free(allocator, has_root);
+		alloc::free(allocator, is_planted);
+		alloc::free(allocator, roots);
+		alloc::free(allocator, stance_lift);
+		alloc::free(allocator, flight_lift);
+		alloc::free(allocator, sunk);
+	}
+
+	bool any_planted = false;
+	for (usz s = 0; s < samples; s++)
+	{
+		if (poses[s].offsets.len != count) continue;
+		float t = times[s];
+		float phase = duration > 0.0f
+			? (!loop && t >= duration ? 1.0f : (t / duration - math::floor(t / duration)))
+			: 0.0f;
+		GroundContacts found = ground_contacts(skeleton, names, ground, phase, contact, down);
+		usz feet = found.count;
+		if (feet == 0) continue;
+
+		usz root = ground_tree_root(skeleton, contact[0]);
+		Matrix4f[]? built = joint_palette(allocator, skeleton, poses[s]);
+		if (catch built) continue;
+		Matrix4f[] palette = built;
+		defer alloc::free(allocator, palette);
+
+		GroundFloor level = floor_of_solve(skeleton, contact[:feet], found.floor, ground.floor_set);
+		if (found.planted > 0)
+		{
+			float lowest = GROUND_FAR;
+			for (usz i = 0; i < feet; i++)
+			{
+				if (down[i]) lowest = math::min(lowest, foot_min_clearance(skeleton, palette, contact[i], level));
+			}
+			is_planted[s] = true;
+			stance_lift[s] = -lowest;
+			any_planted = true;
+		}
+		else
+		{
+			flight_lift[s] = flight_correction(skeleton, names, ground, palette, phase, contact[:feet], level);
+		}
+
+		float min_sunk = GROUND_FAR;
+		for (usz i = 0; i < feet; i++) min_sunk = math::min(min_sunk, joint_clearance(skeleton, palette, contact[i], level));
+		for (usz j = 0; j < count; j++)
+		{
+			if (!level.foot_top(skeleton, j) || ground_tree_root(skeleton, j) != root) continue;
+			if (foot_in_spec(skeleton, names, ground, j)) continue;
+			min_sunk = math::min(min_sunk, skeleton.joints[j].transform(palette[j]).y - (skeleton.joints[j].y + level.shift));
+		}
+		sunk[s] = min_sunk;
+		roots[s] = root;
+		has_root[s] = true;
+	}
+
+	float safe_dur = duration > 0.0f ? duration : 1.0f;
+	for (usz s = 0; s < samples; s++)
+	{
+		if (!has_root[s]) continue;
+		float lift = flight_lift[s];
+		if (any_planted)
+		{
+			if (is_planted[s])
+			{
+				lift = stance_lift[s];
+			}
+			else
+			{
+				sz prev_p = -1;
+				sz next_p = -1;
+				float d_prev = 0.0f;
+				float d_next = 0.0f;
+				if (loop)
+				{
+					for (usz step = 1; step < samples; step++)
+					{
+						usz idx = (s + samples - step) % samples;
+						if (has_root[idx] && is_planted[idx])
+						{
+							prev_p = (sz)idx;
+							d_prev = times[s] >= times[idx] ? times[s] - times[idx] : times[s] + safe_dur - times[idx];
+							break;
+						}
+					}
+					for (usz step = 1; step < samples; step++)
+					{
+						usz idx = (s + step) % samples;
+						if (has_root[idx] && is_planted[idx])
+						{
+							next_p = (sz)idx;
+							d_next = times[idx] >= times[s] ? times[idx] - times[s] : times[idx] + safe_dur - times[s];
+							break;
+						}
+					}
+				}
+				else
+				{
+					for (sz idx = (sz)s - 1; idx >= 0; idx--)
+					{
+						if (has_root[(usz)idx] && is_planted[(usz)idx])
+						{
+							prev_p = idx;
+							d_prev = times[s] - times[(usz)idx];
+							break;
+						}
+					}
+					for (usz idx = s + 1; idx < samples; idx++)
+					{
+						if (has_root[idx] && is_planted[idx])
+						{
+							next_p = (sz)idx;
+							d_next = times[idx] - times[s];
+							break;
+						}
+					}
+				}
+				if (prev_p >= 0 && next_p >= 0 && prev_p != next_p && d_prev + d_next > 1.0e-6f)
+				{
+					float u = math::clamp(d_prev / (d_prev + d_next), 0.0f, 1.0f);
+					u = u * u * (3.0f - 2.0f * u);
+					lift = stance_lift[(usz)prev_p] + (stance_lift[(usz)next_p] - stance_lift[(usz)prev_p]) * u;
+				}
+				else if (prev_p >= 0)
+				{
+					lift = stance_lift[(usz)prev_p];
+				}
+				else if (next_p >= 0)
+				{
+					lift = stance_lift[(usz)next_p];
+				}
+			}
+		}
+
+		if (sunk[s] + lift < 0.0f) lift = -sunk[s];
+		usz root = roots[s];
+		poses[s].offsets[root].y += lift;
+
+		float t = times[s];
+		float phase = duration > 0.0f
+			? (!loop && t >= duration ? 1.0f : (t / duration - math::floor(t / duration)))
+			: 0.0f;
+		GroundContacts found = ground_contacts(skeleton, names, ground, phase, contact, down);
+		GroundFloor level = floor_of_solve(skeleton, contact[:found.count], found.floor, ground.floor_set);
+		for (usz j = 0; j < count; j++)
+		{
+			if (!level.foot_top(skeleton, j) || ground_tree_root(skeleton, j) != root) continue;
+			FootInSpec held = foot_in_spec_of(skeleton, names, ground, contact[:found.count], j);
+			if (held.off_floor) continue;
+			float shift = held.named && level.floor_set ? level.floor - skeleton.joints[held.joint].y : level.shift;
+			lift_toes(allocator, skeleton, &poses[s], j, shift);
+		}
+	}
+}
+
 <* Return signed clearance of `joint` above the floor in `palette` (negative is below). *>
 fn float joint_clearance(Skeleton* skeleton, Matrix4f[] palette, usz joint, GroundFloor level)
 {
@@ -361,7 +572,15 @@ fn GroundSpec detect_foot_contacts(
 		defer alloc::free(allocator, built);
 		for (usz f = 0; f < count; f++)
 		{
-			heights[f * samples + s] = skeleton.joints[feet[f]].transform(built[feet[f]]).y;
+			// Measure lowest point across the entire foot subtree so toe-off stays planted.
+			float min_clear = GROUND_FAR;
+			for (usz j = 0; j < joints; j++)
+			{
+				if (!joint_under(skeleton, feet[f], j)) continue;
+				float clear = skeleton.joints[j].transform(built[j]).y - skeleton.joints[j].y;
+				if (clear < min_clear) min_clear = clear;
+			}
+			heights[f * samples + s] = min_clear;
 		}
 	}
 
