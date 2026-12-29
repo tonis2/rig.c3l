@@ -93,7 +93,7 @@ fn void SourceClip.free(&self, Allocator allocator)
 	*self = {};
 }
 
-<* Options controlling `retarget_clip` grounding, IK pins, and limit clamping. *>
+<* Options controlling `retarget_clip` grounding, IK pins, limit clamping, loop closure, and aim alignment. *>
 struct RetargetOptions
 {
 	bool auto_ground;       // detect foot contacts when `ground` is empty and run `ground_pose`
@@ -102,6 +102,9 @@ struct RetargetOptions
 	PinSpec[] pins;         // optional pin IK constraints (borrowed)
 	JointLimitSpec[] limits;// optional target joint limits used when `clamp_limits` is true (borrowed)
 	bool clamp_limits;      // enforce `limits` during `pin_pose`
+	bool close_loop;        // symmetrically blend end->start seam across cyclic clips
+	String aim_from;        // optional joint name for aim yaw start (e.g. "wrist_R")
+	String aim_to;          // optional joint name for aim yaw end (e.g. "wrist_L")
 }
 
 <* Retargeted animation baked into per-sample target `Pose` frames. *>
@@ -462,6 +465,9 @@ fn RetargetResult? retarget_clip(
 	Quaternionf[] carried = alloc::new_array(allocator, Quaternionf, (sz)tgt_count);
 	int[] digit_hub = alloc::new_array(allocator, int, (sz)tgt_count);
 	Quaternionf[] digit_frame = alloc::new_array(allocator, Quaternionf, (sz)tgt_count);
+	bool[] has_hub_frame = alloc::new_array(allocator, bool, (sz)tgt_count);
+	Quaternionf[] hub_frame = alloc::new_array(allocator, Quaternionf, (sz)tgt_count);
+	bool[] rest_aligned = alloc::new_array(allocator, bool, (sz)tgt_count);
 	defer
 	{
 		alloc::free(allocator, tgt_bones);
@@ -470,9 +476,42 @@ fn RetargetResult? retarget_clip(
 		alloc::free(allocator, carried);
 		alloc::free(allocator, digit_hub);
 		alloc::free(allocator, digit_frame);
+		alloc::free(allocator, has_hub_frame);
+		alloc::free(allocator, hub_frame);
+		alloc::free(allocator, rest_aligned);
 	}
 
-	compute_digit_frames(target, &src.rest, res.joint_map, digit_hub, digit_frame);
+	compute_digit_frames(target, &src.rest, res.joint_map, digit_hub, digit_frame, has_hub_frame, hub_frame);
+
+	// Propagate A-pose/T-pose alignment down bent-elbow sideways arm/hand chains on the same side.
+	for (usz t = 0; t < tgt_count; t++)
+	{
+		int p = target.parents[t];
+		bool parent_aligned = p >= 0 && rest_aligned[(usz)p];
+		int mapped = res.joint_map[t];
+		if (mapped < 0)
+		{
+			rest_aligned[t] = parent_aligned;
+			continue;
+		}
+		usz sj = (usz)mapped;
+		bool aligned = rest_pose_differs(src.bone_dirs[sj], tgt_bones[t]);
+		if (!aligned && parent_aligned)
+		{
+			Vec3 a = src.bone_dirs[sj];
+			Vec3 b = tgt_bones[t];
+			if (a.length_sq() >= 1.0e-12f && b.length_sq() >= 1.0e-12f)
+			{
+				a = a.normalize();
+				b = b.normalize();
+				if (math::min(math::abs(a.x), math::abs(b.x)) >= REST_ALIGN_SIDEWAYS && a.x * b.x > 0.0f)
+				{
+					aligned = true;
+				}
+			}
+		}
+		rest_aligned[t] = aligned;
+	}
 
 	float safe_src_h = src_height > 1.0e-6f ? src_height : 1.0f;
 
@@ -520,7 +559,16 @@ fn RetargetResult? retarget_clip(
 			}
 			Quaternionf authored = src_world_rot[sj];
 			if (p < 0) heading = figure_heading(authored);
-			carried[t] = carried_turn(authored, src.bone_dirs[sj], tgt_bones[t], heading);
+			if (rest_aligned[t])
+			{
+				// Use the full orthonormal hub frame at wrists so palm roll cancels cleanly with child digits.
+				Quaternionf onto = has_hub_frame[t] ? hub_frame[t] : bone_carry(src.bone_dirs[sj], tgt_bones[t]);
+				carried[t] = authored.mul(onto.invert()).normalize();
+			}
+			else
+			{
+				carried[t] = carried_turn(authored, src.bone_dirs[sj], tgt_bones[t], heading);
+			}
 			pose.rotations[t] = onto_parent.invert().mul(carried[t]).normalize();
 
 			if (p < 0)
@@ -562,7 +610,180 @@ fn RetargetResult? retarget_clip(
 		}
 	}
 
+	if (opts.close_loop && res.loop && samples >= 2)
+	{
+		close_retarget_loop(&res);
+	}
+	if (opts.aim_from.len > 0 && opts.aim_to.len > 0)
+	{
+		align_retarget_aim(target, target_names, &res, opts.aim_from, opts.aim_to);
+	}
+
 	return res;
+}
+
+// --- Local loop-closure and aim-alignment helpers ---
+
+fn void close_retarget_loop(RetargetResult* res) @local
+{
+	usz samples = res.poses.len;
+	if (samples < 2) return;
+	usz last = samples - 1;
+	usz joints = res.poses[0].rotations.len;
+	if (joints == 0) return;
+
+	@pool()
+	{
+		Quaternionf[] half_rot = alloc::new_array(tmem, Quaternionf, (sz)joints);
+		Vec3[] d_off = alloc::new_array(tmem, Vec3, (sz)joints);
+		Quaternionf id = quaternion::IDENTITY;
+		for (usz j = 0; j < joints; j++)
+		{
+			Quaternionf q0 = res.poses[0].rotations[j];
+			Quaternionf qe = res.poses[last].rotations[j];
+			Quaternionf q_err = q0.mul(qe.invert()).normalize();
+			if (q_err.v.w < 0.0f) q_err = -q_err;
+			half_rot[j] = id.slerp(q_err, 0.5f).normalize();
+			d_off[j] = res.poses[0].offsets[j] - res.poses[last].offsets[j];
+		}
+
+		for (usz s = 0; s < samples; s++)
+		{
+			float u = res.duration > 0.0f
+				? math::clamp(res.times[s] / res.duration, 0.0f, 1.0f)
+				: (float)s / (float)last;
+			for (usz j = 0; j < joints; j++)
+			{
+				Quaternionf corr = u <= 0.5f
+					? id.slerp(half_rot[j].invert(), 1.0f - 2.0f * u).normalize()
+					: id.slerp(half_rot[j], 2.0f * u - 1.0f).normalize();
+				res.poses[s].rotations[j] = corr.mul(res.poses[s].rotations[j]).normalize();
+				res.poses[s].offsets[j] += d_off[j] * (u - 0.5f);
+			}
+		}
+	};
+}
+
+fn sz find_joint_exact(String[] names, String want) @local
+{
+	foreach (sz i, n : names)
+	{
+		if (n == want) return i;
+	}
+	return -1;
+}
+
+fn sz find_joint_first(String[] names, String[] candidates) @local
+{
+	foreach (String c : candidates)
+	{
+		sz idx = find_joint_exact(names, c);
+		if (idx >= 0) return idx;
+	}
+	return -1;
+}
+
+fn void align_retarget_aim(Skeleton* target, String[] target_names, RetargetResult* res, String aim_from, String aim_to) @local
+{
+	sz idx_from = find_joint_exact(target_names, aim_from);
+	sz idx_to = find_joint_exact(target_names, aim_to);
+	usz samples = res.poses.len;
+	if (idx_from < 0 || idx_to < 0 || idx_from == idx_to || samples == 0) return;
+
+	String[6] chest_names = { "chest", "c_spine3", "spine_upper", "spine2", "spine1", "spine" };
+	String[3] head_names = { "head", "c_head", "neck" };
+	sz idx_chest = find_joint_first(target_names, chest_names[..]);
+	sz idx_head = find_joint_first(target_names, head_names[..]);
+	float tgt_h = target.height();
+	float rest_root_y = target.joints[0].y;
+
+	@pool()
+	{
+		Vec3[] p_from = alloc::new_array(tmem, Vec3, (sz)samples);
+		Vec3[] p_to = alloc::new_array(tmem, Vec3, (sz)samples);
+		Vec3[] p_head = alloc::new_array(tmem, Vec3, (sz)samples);
+		float[] chest_y = alloc::new_array(tmem, float, (sz)samples);
+		float[] d_xz = alloc::new_array(tmem, float, (sz)samples);
+
+		for (usz s = 0; s < samples; s++)
+		{
+			Matrix4f[]? pal = joint_palette(tmem, target, res.poses[s]);
+			if (catch pal) return;
+			p_from[s] = target.joints[(usz)idx_from].transform(pal[(usz)idx_from]);
+			p_to[s] = target.joints[(usz)idx_to].transform(pal[(usz)idx_to]);
+			chest_y[s] = idx_chest >= 0
+				? target.joints[(usz)idx_chest].transform(pal[(usz)idx_chest]).y
+				: rest_root_y + 0.72f * tgt_h;
+			p_head[s] = idx_head >= 0
+				? target.joints[(usz)idx_head].transform(pal[(usz)idx_head])
+				: (Vec3){ 0.0f, rest_root_y + 0.90f * tgt_h, 0.0f };
+			float dx = p_to[s].x - p_from[s].x;
+			float dz = p_to[s].z - p_from[s].z;
+			d_xz[s] = math::sqrt(dx * dx + dz * dz);
+		}
+
+		float min_d = 0.25f * tgt_h;
+		sz best_strict = -1;
+		float best_strict_score = -1.0e30f;
+		sz best_any = -1;
+		float best_any_score = -1.0e30f;
+
+		for (usz s = 0; s < samples; s++)
+		{
+			float v_from = 0.0f;
+			float v_to = 0.0f;
+			if (samples >= 2)
+			{
+				usz lo = s > 0 ? s - 1 : 0;
+				usz hi = s + 1 < samples ? s + 1 : samples - 1;
+				float dt = res.times[hi] - res.times[lo];
+				if (dt > 1.0e-5f)
+				{
+					v_from = (p_from[hi] - p_from[lo]).length() / dt;
+					v_to = (p_to[hi] - p_to[lo]).length() / dt;
+				}
+			}
+			float score = d_xz[s] - 3.0f * (p_from[s] - p_head[s]).length() - 1.5f * (v_from + v_to);
+			if (d_xz[s] > 1.0e-4f && score > best_any_score)
+			{
+				best_any_score = score;
+				best_any = (sz)s;
+			}
+			if (p_to[s].y > chest_y[s] + 0.05f && p_from[s].y > chest_y[s] - 0.05f && d_xz[s] > min_d && score > best_strict_score)
+			{
+				best_strict_score = score;
+				best_strict = (sz)s;
+			}
+		}
+
+		sz best_f = best_strict >= 0 ? best_strict : best_any;
+		if (best_f < 0) return;
+
+		usz win_lo = best_f >= 5 ? (usz)(best_f - 5) : 0;
+		usz win_hi = (usz)best_f + 5 < samples ? (usz)best_f + 5 : samples - 1;
+		float sum_dx = 0.0f;
+		float sum_dz = 0.0f;
+		for (usz s = win_lo; s <= win_hi; s++)
+		{
+			if (best_strict >= 0 && d_xz[s] <= min_d) continue;
+			if (d_xz[s] <= 1.0e-4f) continue;
+			sum_dx += (p_to[s].x - p_from[s].x) / d_xz[s];
+			sum_dz += (p_to[s].z - p_from[s].z) / d_xz[s];
+		}
+		if (sum_dx * sum_dx + sum_dz * sum_dz <= 1.0e-8f) return;
+
+		float yaw = math::atan2(sum_dx, sum_dz);
+		Quaternionf q_align = quaternion::from_axis_angle{float}({ 0.0f, 1.0f, 0.0f }, -yaw);
+		for (usz s = 0; s < samples; s++)
+		{
+			foreach (usz j, int p : target.parents)
+			{
+				if (p >= 0) continue;
+				res.poses[s].rotations[j] = q_align.mul(res.poses[s].rotations[j]).normalize();
+				res.poses[s].offsets[j] = q_align.rotate_vec3(res.poses[s].offsets[j]);
+			}
+		}
+	};
 }
 
 // --- Local glTF import helpers ---
@@ -572,11 +793,15 @@ fn void compute_digit_frames(
 	Skeleton* source,
 	int[] joint_map,
 	int[] digit_hub,
-	Quaternionf[] digit_frame) @local => @pool()
+	Quaternionf[] digit_frame,
+	bool[] has_hub_frame,
+	Quaternionf[] hub_frame) @local => @pool()
 {
 	usz tgt_count = target.len();
 	digit_hub[:tgt_count] = -1;
 	foreach (&q : digit_frame[:tgt_count]) *q = quaternion::IDENTITY;
+	has_hub_frame[:tgt_count] = false;
+	foreach (&q : hub_frame[:tgt_count]) *q = quaternion::IDENTITY;
 
 	float tgt_h = target.height();
 	if (tgt_h <= 1.0e-6f) return;
@@ -672,6 +897,8 @@ fn void compute_digit_frames(
 		Quaternionf q_src = quat_from_basis(s_long, s_across, s_palm).normalize();
 		Quaternionf q_tgt = quat_from_basis(t_long, t_across, t_palm).normalize();
 		Quaternionf q_hand = q_tgt.mul(q_src.invert()).normalize();
+		has_hub_frame[t_hub] = true;
+		hub_frame[t_hub] = q_hand;
 
 		for (sz d = 0; d < count; d++)
 		{

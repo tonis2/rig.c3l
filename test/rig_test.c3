@@ -704,3 +704,302 @@ fn void test_match_and_retarget_mhr_style_fingers() @test
 	if (q_ring.v.w < 0.0f) q_ring = -q_ring;
 	test::lt(q_ring.to_axis_angle().w, 0.02f);
 }
+
+fn void test_bone_continuation_skips_coincident_parent() @test
+{
+	// MHR-style coincident wrist_twist -> wrist fork: pinky0 is listed first and angled down,
+	// middle1 is straight along lowarm. Skipping coincident wrist_twist must pick middle1.
+	Vec3[5] joints = {
+		{ 0.30f, 1.25f, 0.00f }, // 0 lowarm
+		{ 0.55f, 1.25f, 0.00f }, // 1 wrist_twist
+		{ 0.55f, 1.25f, 0.00f }, // 2 wrist (coincident with wrist_twist)
+		{ 0.60f, 1.15f, 0.00f }, // 3 pinky0 (angled steeply down)
+		{ 0.65f, 1.25f, 0.00f }, // 4 middle1 (aligned with lowarm)
+	};
+	int[5] parents = { -1, 0, 1, 2, 2 };
+	rig::Skeleton skel = { .joints = joints[..], .parents = parents[..] };
+
+	Vec3[] dirs = skel.bone_directions(mem);
+	defer mem::free(dirs);
+
+	Vec3 want = (joints[4] - joints[2]).normalize();
+	test::eq_approx(dirs[2].x, want.x, delta: 1.0e-4f);
+	test::eq_approx(dirs[2].y, want.y, delta: 1.0e-4f);
+	test::eq_approx(dirs[2].z, want.z, delta: 1.0e-4f);
+}
+
+fn void test_retarget_bent_elbow_apose_to_tpose_arm_and_hand() @test
+{
+	// Source: MHR-style A-pose left arm (uparm down, lowarm bent forward+down, coincident
+	// wrist_twist -> wrist, 3 digit chains pitched down+forward).
+	Vec3[15] src_j = {
+		{ 0.00f, 0.96f, 0.00f }, // 0 hips
+		{ 0.00f, 1.34f, 0.00f }, // 1 chest
+		{ 0.15f, 1.44f, 0.00f }, // 2 l_uparm
+		{ 0.33f, 1.24f, 0.01f }, // 3 l_lowarm
+		{ 0.52f, 1.13f, 0.13f }, // 4 l_wrist_twist
+		{ 0.52f, 1.13f, 0.13f }, // 5 l_wrist (coincident)
+		{ 0.57f, 1.09f, 0.21f }, // 6 l_index1
+		{ 0.60f, 1.06f, 0.25f }, // 7 l_index2
+		{ 0.58f, 1.08f, 0.18f }, // 8 l_middle1
+		{ 0.61f, 1.05f, 0.22f }, // 9 l_middle2
+		{ 0.56f, 1.06f, 0.12f }, // 10 l_pinky1
+		{ 0.58f, 1.03f, 0.13f }, // 11 l_pinky2
+		{ -0.15f, 1.44f, 0.00f },// 12 r_uparm
+		{ -0.52f, 1.13f, 0.13f },// 13 r_wrist
+		{ 0.10f, 0.05f, 0.00f }, // 14 l_foot
+	};
+	int[15] src_p = { -1, 0, 1, 2, 3, 4, 5, 6, 5, 8, 5, 10, 1, 12, 0 };
+	String[15] src_n = {
+		"root", "c_spine3", "l_uparm", "l_lowarm", "l_wrist_twist", "l_wrist",
+		"l_index1", "l_index2", "l_middle1", "l_middle2", "l_pinky1", "l_pinky2",
+		"r_uparm", "r_wrist", "l_foot",
+	};
+	rig::Skeleton src = { .joints = src_j[..], .parents = src_p[..] };
+
+	// Target: straight T-pose left arm (+X) with level hand and flat palm (palm normal -Y).
+	Vec3[14] tgt_j = {
+		{ 0.00f, 0.96f, 0.00f }, // 0 hips
+		{ 0.00f, 1.34f, 0.00f }, // 1 chest
+		{ 0.20f, 1.46f, 0.00f }, // 2 shoulder_L
+		{ 0.42f, 1.42f, 0.00f }, // 3 elbow_L
+		{ 0.70f, 1.42f, 0.00f }, // 4 wrist_L
+		{ 0.79f, 1.42f, 0.04f }, // 5 index_1_L
+		{ 0.83f, 1.42f, 0.04f }, // 6 index_2_L
+		{ 0.80f, 1.42f, 0.00f }, // 7 middle_1_L
+		{ 0.84f, 1.42f, 0.00f }, // 8 middle_2_L
+		{ 0.78f, 1.42f, -0.04f },// 9 pinky_1_L
+		{ 0.82f, 1.42f, -0.04f },// 10 pinky_2_L
+		{ -0.20f, 1.46f, 0.00f },// 11 shoulder_R
+		{ -0.70f, 1.42f, 0.00f },// 12 wrist_R
+		{ 0.10f, 0.05f, 0.00f }, // 13 foot_L
+	};
+	int[14] tgt_p = { -1, 0, 1, 2, 3, 4, 5, 4, 7, 4, 9, 1, 11, 0 };
+	String[14] tgt_n = {
+		"hips", "chest", "shoulder_L", "elbow_L", "wrist_L",
+		"index_1_L", "index_2_L", "middle_1_L", "middle_2_L", "pinky_1_L", "pinky_2_L",
+		"shoulder_R", "wrist_R", "foot_L",
+	};
+	rig::Skeleton tgt = { .joints = tgt_j[..], .parents = tgt_p[..] };
+
+	usz src_count = src.len();
+	Vec3[] s_dirs = src.bone_directions(mem);
+	defer mem::free(s_dirs);
+
+	// Pose source arm straight along +X using the same 3-finger hand basis as compute_digit_frames.
+	Vec3 s_long = ((src_j[7] - src_j[5]) + (src_j[9] - src_j[5]) + (src_j[11] - src_j[5])).normalize();
+	Vec3 s_raw_ac = (src_j[7] - src_j[5]).normalize() - (src_j[11] - src_j[5]).normalize();
+	Vec3 s_across = (s_raw_ac - s_long * s_raw_ac.dot(s_long)).normalize();
+	Vec3 s_palm = s_long.cross(s_across).normalize();
+
+	Vec3 t_long = ((tgt_j[6] - tgt_j[4]) + (tgt_j[8] - tgt_j[4]) + (tgt_j[10] - tgt_j[4])).normalize();
+	Vec3 t_raw_ac = (tgt_j[6] - tgt_j[4]).normalize() - (tgt_j[10] - tgt_j[4]).normalize();
+	Vec3 t_across = (t_raw_ac - t_long * t_raw_ac.dot(t_long)).normalize();
+	Vec3 t_palm = t_long.cross(t_across).normalize();
+
+	// Compute world rotations bringing each segment to target T-pose (+X, level palm -Y).
+	Quaternionf w_up = rig::bone_carry(s_dirs[2], { 1.0f, 0.0f, 0.0f });
+	Quaternionf w_lo = rig::bone_carry(s_dirs[3], { 1.0f, 0.0f, 0.0f });
+	// Carry source hand rest basis onto target level hand rest basis (+X long, +Z across, -Y palm).
+	Quaternionf q_src = rig::quat_from_basis(s_long, s_across, s_palm).normalize();
+	Quaternionf q_tgt = rig::quat_from_basis(t_long, t_across, t_palm).normalize();
+	Quaternionf w_wr = q_tgt.mul(q_src.invert()).normalize();
+
+	rig::SourceClip clip = {
+		.name = ((String)"aim").copy(mem),
+		.duration = 0.5f,
+		.loop = false,
+		.rest = {
+			.joints = alloc::new_array(mem, Vec3, (sz)src_count),
+			.parents = alloc::new_array(mem, int, (sz)src_count),
+		},
+		.joint_names = alloc::new_array(mem, String, (sz)src_count),
+		.bone_dirs = src.bone_directions(mem),
+		.times = alloc::new_array(mem, float, 2),
+		.turns = alloc::new_array(mem, Quaternionf, (sz)(src_count * 2)),
+		.slides = alloc::new_array(mem, Vec3, (sz)(src_count * 2)),
+		.has_rotation = alloc::new_array(mem, bool, (sz)src_count),
+		.has_translation = alloc::new_array(mem, bool, (sz)src_count),
+		.moved = alloc::new_array(mem, float, (sz)src_count),
+	};
+	defer clip.free(mem);
+	clip.rest.joints[:src_count] = src_j[..];
+	clip.rest.parents[:src_count] = src_p[..];
+	for (usz j = 0; j < src_count; j++) clip.joint_names[j] = src_n[j].copy(mem);
+	clip.times[0] = 0.0f;
+	clip.times[1] = 0.5f;
+	foreach (&q : clip.turns) *q = quaternion::IDENTITY;
+	// Also rotate hips by 30 deg yaw so any erroneous heading-wrapping on elbow/wrist becomes unmistakable!
+	Quaternionf hip_yaw = quaternion::from_axis_angle{float}({ 0.0f, 1.0f, 0.0f }, 0.523599f);
+	Quaternionf l_up = hip_yaw.invert().mul(w_up).normalize();
+	Quaternionf l_lo = w_up.invert().mul(w_lo).normalize();
+	Quaternionf l_wr = w_lo.invert().mul(w_wr).normalize();
+	for (usz f = 0; f < 2; f++)
+	{
+		clip.turns[f * src_count + 0] = hip_yaw;
+		clip.turns[f * src_count + 2] = l_up;
+		clip.turns[f * src_count + 3] = l_lo;
+		clip.turns[f * src_count + 5] = l_wr;
+	}
+	clip.has_rotation[0] = true;
+	clip.has_rotation[2] = true;
+	clip.has_rotation[3] = true;
+	clip.has_rotation[5] = true;
+	clip.moved[0] = 0.523599f;
+	clip.moved[2] = 1.0f;
+	clip.moved[3] = 1.0f;
+	clip.moved[5] = 1.0f;
+
+	rig::RetargetResult res = rig::retarget_clip(mem, &clip, &tgt, tgt_n[..])!!;
+	defer res.free(mem);
+
+	Matrix4f[] pal = rig::joint_palette(mem, &tgt, res.poses[0])!!;
+	defer mem::free(pal);
+
+	Vec3 p_el = tgt.joints[3].transform(pal[3]);
+	Vec3 p_wr = tgt.joints[4].transform(pal[4]);
+	Vec3 p_ix = tgt.joints[6].transform(pal[6]);
+	Vec3 p_md = tgt.joints[8].transform(pal[8]);
+	Vec3 p_pk = tgt.joints[10].transform(pal[10]);
+
+	Vec3 tgt_fa = (p_wr - p_el).normalize();
+	Vec3 tgt_hd = ((p_ix - p_wr) + (p_md - p_wr) + (p_pk - p_wr)).normalize();
+	Vec3 tgt_ac_raw = (p_ix - p_wr).normalize() - (p_pk - p_wr).normalize();
+	Vec3 tgt_ac = (tgt_ac_raw - tgt_hd * tgt_ac_raw.dot(tgt_hd)).normalize();
+	Vec3 tgt_pm = tgt_hd.cross(tgt_ac).normalize();
+
+	Vec3 want_fa = w_lo.rotate_vec3(s_dirs[3]).normalize();
+	Vec3 want_hd = w_wr.rotate_vec3(s_long).normalize();
+	Vec3 want_pm = w_wr.rotate_vec3(s_palm).normalize();
+
+	test::eq_approx(tgt_fa.x, want_fa.x, delta: 0.05f);
+	test::eq_approx(tgt_fa.y, want_fa.y, delta: 0.05f);
+	test::eq_approx(tgt_fa.z, want_fa.z, delta: 0.05f);
+	test::eq_approx(tgt_hd.x, want_hd.x, delta: 0.05f);
+	test::eq_approx(tgt_hd.y, want_hd.y, delta: 0.05f);
+	test::eq_approx(tgt_hd.z, want_hd.z, delta: 0.05f);
+	test::eq_approx(tgt_pm.x, want_pm.x, delta: 0.05f);
+	test::eq_approx(tgt_pm.y, want_pm.y, delta: 0.05f);
+	test::eq_approx(tgt_pm.z, want_pm.z, delta: 0.05f);
+}
+
+fn void test_retarget_close_loop_closes_seam() @test
+{
+	Vec3[3] jts = {
+		{ 0.0f, 1.0f, 0.0f },
+		{ 0.0f, 1.4f, 0.0f },
+		{ 0.0f, 1.7f, 0.0f },
+	};
+	int[3] parents = { -1, 0, 1 };
+	String[3] names = { "hips", "chest", "head" };
+	rig::Skeleton skel = { .joints = jts[..], .parents = parents[..] };
+
+	rig::SourceClip clip = {
+		.name = ((String)"cycle").copy(mem),
+		.duration = 1.0f,
+		.loop = true,
+		.rest = {
+			.joints = alloc::new_array(mem, Vec3, 3),
+			.parents = alloc::new_array(mem, int, 3),
+		},
+		.joint_names = alloc::new_array(mem, String, 3),
+		.bone_dirs = skel.bone_directions(mem),
+		.times = alloc::new_array(mem, float, 5),
+		.turns = alloc::new_array(mem, Quaternionf, 15),
+		.slides = alloc::new_array(mem, Vec3, 15),
+		.has_rotation = alloc::new_array(mem, bool, 3),
+		.has_translation = alloc::new_array(mem, bool, 3),
+		.moved = alloc::new_array(mem, float, 3),
+	};
+	defer clip.free(mem);
+	clip.rest.joints[:3] = jts[..];
+	clip.rest.parents[:3] = parents[..];
+	for (usz i = 0; i < 3; i++) clip.joint_names[i] = names[i].copy(mem);
+	foreach (&q : clip.turns) *q = quaternion::IDENTITY;
+	for (usz s = 0; s < 5; s++)
+	{
+		float u = (float)s / 4.0f;
+		clip.times[s] = u;
+		// Intentional seam gap of 0.35 rad on spine and 0.08 on root Y offset.
+		float ang = 0.35f * u;
+		clip.turns[s * 3 + 1] = quaternion::from_axis_angle{float}({ 1.0f, 0.0f, 0.0f }, ang);
+		clip.slides[s * 3 + 0] = { 0.0f, 0.08f * u, 0.0f };
+	}
+	clip.has_rotation[1] = true;
+	clip.has_translation[0] = true;
+	clip.moved[1] = 0.35f;
+
+	rig::RetargetResult res = rig::retarget_clip(mem, &clip, &skel, names[..], { .close_loop = true })!!;
+	defer res.free(mem);
+
+	for (usz j = 0; j < 3; j++)
+	{
+		float dot = math::abs(res.poses[0].rotations[j].v.dot(res.poses[4].rotations[j].v));
+		test::eq_approx(dot, 1.0f, delta: 1.0e-5f);
+		test::eq_approx(res.poses[0].offsets[j].x, res.poses[4].offsets[j].x, delta: 1.0e-5f);
+		test::eq_approx(res.poses[0].offsets[j].y, res.poses[4].offsets[j].y, delta: 1.0e-5f);
+		test::eq_approx(res.poses[0].offsets[j].z, res.poses[4].offsets[j].z, delta: 1.0e-5f);
+	}
+	// Midpoint frame remains unchanged by symmetric seam correction.
+	float mid_dot = math::abs(res.poses[2].rotations[1].v.dot(quaternion::from_axis_angle{float}({ 1.0f, 0.0f, 0.0f }, 0.175f).v));
+	test::eq_approx(mid_dot, 1.0f, delta: 1.0e-4f);
+}
+
+fn void test_retarget_aim_alignment_points_to_plus_z() @test
+{
+	Vec3[5] jts = {
+		{ 0.0f, 1.0f, 0.0f },   // 0 hips
+		{ 0.0f, 1.4f, 0.0f },   // 1 chest
+		{ 0.0f, 1.7f, 0.0f },   // 2 head
+		{ -0.3f, 1.48f, -0.1f },// 3 wrist_R
+		{ 0.4f, 1.50f, 0.1f },  // 4 wrist_L
+	};
+	int[5] parents = { -1, 0, 1, 1, 1 };
+	String[5] names = { "hips", "chest", "head", "wrist_R", "wrist_L" };
+	rig::Skeleton skel = { .joints = jts[..], .parents = parents[..] };
+
+	rig::SourceClip clip = {
+		.name = ((String)"shoot").copy(mem),
+		.duration = 0.5f,
+		.loop = false,
+		.rest = {
+			.joints = alloc::new_array(mem, Vec3, 5),
+			.parents = alloc::new_array(mem, int, 5),
+		},
+		.joint_names = alloc::new_array(mem, String, 5),
+		.bone_dirs = skel.bone_directions(mem),
+		.times = alloc::new_array(mem, float, 3),
+		.turns = alloc::new_array(mem, Quaternionf, 15),
+		.slides = alloc::new_array(mem, Vec3, 15),
+		.has_rotation = alloc::new_array(mem, bool, 5),
+		.has_translation = alloc::new_array(mem, bool, 5),
+		.moved = alloc::new_array(mem, float, 5),
+	};
+	defer clip.free(mem);
+	clip.rest.joints[:5] = jts[..];
+	clip.rest.parents[:5] = parents[..];
+	for (usz i = 0; i < 5; i++) clip.joint_names[i] = names[i].copy(mem);
+	foreach (&q : clip.turns) *q = quaternion::IDENTITY;
+	Quaternionf yaw = quaternion::from_axis_angle{float}({ 0.0f, 1.0f, 0.0f }, 0.7f);
+	for (usz s = 0; s < 3; s++)
+	{
+		clip.times[s] = 0.25f * (float)s;
+		clip.turns[s * 5 + 0] = yaw;
+	}
+	clip.has_rotation[0] = true;
+	clip.moved[0] = 0.7f;
+
+	rig::RetargetResult res = rig::retarget_clip(mem, &clip, &skel, names[..], {
+		.aim_from = "wrist_R",
+		.aim_to = "wrist_L",
+	})!!;
+	defer res.free(mem);
+
+	Matrix4f[] pal = rig::joint_palette(mem, &skel, res.poses[1])!!;
+	defer mem::free(pal);
+	Vec3 p_from = jts[3].transform(pal[3]);
+	Vec3 p_to = jts[4].transform(pal[4]);
+	Vec3 d = p_to - p_from;
+	float yaw_err = math::abs(math::atan2(d.x, d.z));
+	test::lt(yaw_err, 1.0e-4f);
+}

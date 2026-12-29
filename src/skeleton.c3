@@ -88,18 +88,26 @@ fn Vec3[] Skeleton.tails(&self, Allocator allocator)
 			continue;
 		}
 
-		int parent = self.parents[i];
-		if (parent >= 0 && (usz)parent < count)
+		int above = self.parents[i];
+		for (usz steps = 0; above >= 0 && (usz)above < count && steps < count; steps++)
 		{
-			Vec3 arriving = self.joints[i] - self.joints[(usz)parent];
+			Vec3 arriving = self.joints[i] - self.joints[(usz)above];
 			if (arriving.length_sq() > 1.0e-18f)
 			{
 				tails[i] = self.joints[i] + arriving * TAIL_EXTRUDE;
-				continue;
+				break;
 			}
+			above = self.parents[(usz)above];
+			if (above < 0 || (usz)above >= count) tails[i] = self.joints[i] + (Vec3){ 0, TAIL_EXTRUDE, 0 };
 		}
-
-		tails[i] = self.joints[i] + (Vec3){ 0, TAIL_EXTRUDE, 0 };
+		if (self.parents[i] < 0 || (usz)self.parents[i] >= count)
+		{
+			tails[i] = self.joints[i] + (Vec3){ 0, TAIL_EXTRUDE, 0 };
+		}
+		else if ((tails[i] - self.joints[i]).length_sq() <= 1.0e-18f)
+		{
+			tails[i] = self.joints[i] + (Vec3){ 0, TAIL_EXTRUDE, 0 };
+		}
 	}
 
 	return tails;
@@ -111,17 +119,20 @@ fn float bone_continuation(Skeleton* skeleton, usz parent, usz child) @private
 	float onward_sq = onward.length_sq();
 	if (onward_sq < 1.0e-18f) return -2.0f;
 
+	usz count = skeleton.joints.len;
 	int above = skeleton.parents[parent];
-	if (above < 0 || (usz)above >= skeleton.joints.len)
+	for (usz steps = 0; above >= 0 && (usz)above < count && steps < count; steps++)
 	{
-		return onward.y / math::sqrt(onward_sq);
+		Vec3 arriving = skeleton.joints[parent] - skeleton.joints[(usz)above];
+		float arriving_sq = arriving.length_sq();
+		if (arriving_sq >= 1.0e-18f)
+		{
+			return onward.dot(arriving) / math::sqrt(onward_sq * arriving_sq);
+		}
+		above = skeleton.parents[(usz)above];
 	}
 
-	Vec3 arriving = skeleton.joints[parent] - skeleton.joints[(usz)above];
-	float arriving_sq = arriving.length_sq();
-	if (arriving_sq < 1.0e-18f) return 0;
-
-	return onward.dot(arriving) / math::sqrt(onward_sq * arriving_sq);
+	return onward.y / math::sqrt(onward_sq);
 }
 
 <*
